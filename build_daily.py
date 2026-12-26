@@ -26,6 +26,7 @@ import html
 import ssl
 import email.utils
 import datetime
+import sys
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -263,7 +264,11 @@ def classify(text):
     return "行业动态"
 
 
+FETCH_FAILURES = []  # 各源抓取/解析失败原因，main 抓取为 0 时写入 NEEDS_REVIEW.md
+
+
 def build_data():
+    FETCH_FAILURES.clear()
     all_items = []
     for idx, (name, url) in enumerate(SOURCES):
         if idx > 0:
@@ -277,6 +282,7 @@ def build_data():
             except Exception as e:
                 last_err = e
         if not text:
+            FETCH_FAILURES.append(f"{name} 抓取失败: {last_err}")
             print(f"  [跳过] {name} 抓取失败: {last_err}")
             continue
         try:
@@ -284,6 +290,7 @@ def build_data():
             all_items.extend(its)
             print(f"  抓取 {name}: {len(its)} 条")
         except Exception as e:
+            FETCH_FAILURES.append(f"{name} 解析失败: {e}")
             print(f"  [跳过] {name} 解析失败: {e}")
 
     # 跨源去重（按标题归一化）
@@ -517,7 +524,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <p class="tagline">每 6 小时自动更新的 AI 行业快讯</p>
         <p class="hero-date" id="heroDate"></p>
         <div class="stat-row">
-          <div class="stat total"><div class="num" id="statTotal">0</div><div class="lbl">总条数</div></div>
+          <div class="stat total"><div class="num" id="statTotal">__TOTAL__</div><div class="lbl">总条数</div></div>
           <div class="stat"><div class="num">6h</div><div class="lbl">更新频率</div></div>
           <div class="stat"><div class="num" id="statSec">5</div><div class="lbl">内容分类</div></div>
         </div>
@@ -683,6 +690,21 @@ def esc_attr(s):
 def main():
     print("抓取中文科技媒体 RSS ...")
     data = build_data()
+    total = sum(len(s["items"]) for s in data["sections"])
+    if total == 0:
+        # 保险：抓取全军覆没时不覆盖上一期，保留旧页面；记录原因并以非零退出，
+        # 使 GitHub Actions 标红且不提交（旧 docs/index.html 原样保留）。
+        reasons = FETCH_FAILURES or ["各源均返回但过滤后为 0 条（无抓取/解析异常）"]
+        log_path = os.path.join(HERE, "NEEDS_REVIEW.md")
+        with io.open(log_path, "w", encoding="utf-8") as f:
+            f.write(f"# 晨报抓取为 0，未覆盖上一期\n\n- 日期: {data['date']}\n"
+                    f"- 生成时间(UTC): {data['generatedAt']}\n- 失败原因:\n")
+            for r in reasons:
+                f.write(f"  - {r}\n")
+        print("错误: 抓取结果为 0 条，已保留上一期页面，未覆盖输出。原因:", file=sys.stderr)
+        for r in reasons:
+            print(f"  - {r}", file=sys.stderr)
+        sys.exit(1)
     # 防 XSS：json.dumps 不会转义 '/'，若 RSS 标题含 </script> 会提前闭合脚本标签导致注入。
     # 将 '</' 转成 '<\/' —— HTML 解析器看不到闭合标签，而 JS 解析字符串时 '\/' 仍等于 '/'，数据无损。
     safe_data = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
@@ -690,13 +712,12 @@ def main():
 
     og_title = HEAD_TAG + " · " + data["date"]
     og_desc = "中文 AI 资讯每日聚合：模型发布/更新、产品发布/更新、行业动态、论文研究、技巧与观点，来自量子位、IT之家、InfoQ、爱范儿等。"
-    html = html.replace("__OG_TITLE__", esc_attr(og_title)).replace("__OG_DESC__", esc_attr(og_desc))
+    html = html.replace("__OG_TITLE__", esc_attr(og_title)).replace("__OG_DESC__", esc_attr(og_desc)).replace("__TOTAL__", str(total))
 
     os.makedirs(os.path.dirname(OUT_HTML) or ".", exist_ok=True)
     with io.open(OUT_HTML, "w", encoding="utf-8") as f:
         f.write(html)
 
-    total = sum(len(s["items"]) for s in data["sections"])
     print(f"OK  日期={data['date']}  版块={len(data['sections'])}  总条数={total}")
     print("  各版块:", {s["label"]: len(s["items"]) for s in data["sections"]})
     print(f"输出: {OUT_HTML}")
